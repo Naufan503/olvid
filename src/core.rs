@@ -3,14 +3,17 @@ use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 
 pub const W: usize = 320;
+pub const B: usize = 8;
+pub type Bands = [[f32; 2]; B];
+pub type Zooms = Vec<(usize, usize)>;
 
 #[derive(Clone)]
-pub struct Analysis { pub path: Vec<[f32; 3 + 1]>, pub w: usize, pub h: usize, pub fps: String }
+pub struct Analysis { pub bands: Vec<Bands>, pub path: Vec<[f32; 3 + 1]>, pub w: usize, pub h: usize, pub fps: String }
 
 #[derive(Clone)]
 pub struct Settings {
     pub on: [bool; 4], pub smooth: [usize; 4], // X, Y, rotasi, skala
-    pub mode: usize, pub noise: [f32; 3],
+    pub mode: usize, pub noise: [f32; 3], pub jelly: f32, pub keep_zoom: bool,
 }
 
 fn cmd(name: &str) -> Command {
@@ -26,9 +29,9 @@ fn spawn(c: &mut Command) -> Result<Child, String> {
 /// false = frame habis
 fn fill(r: &mut impl Read, buf: &mut [u8]) -> bool { r.read_exact(buf).is_ok() }
 
-fn motion(a: &[u8], b: &[u8], h: usize) -> [f32; 4] {
-    let found: Vec<[f32; 4]> = (0..24).into_par_iter().filter_map(|n| {
-        let (x, y) = ((W * (n % 6 + 1) / 7) as i32, (h * (n / 6 + 1) / 5) as i32);
+fn motion(a: &[u8], b: &[u8], h: usize) -> ([f32; 4], Bands) {
+    let found: Vec<[f32; 4]> = (0..48).into_par_iter().filter_map(|n| {
+        let (x, y) = ((W * (n % 6 + 1) / 7) as i32, (h * (n / 6 + 1) / 9) as i32);
         let at = |f: &[u8], x: i32, y: i32| f[y.clamp(0, h as i32 - 1) as usize * W + x.clamp(0, W as i32 - 1) as usize] as i32;
         let (mut lo, mut hi) = (255, 0);
         for v in -8..8 { for u in -8..8 { let g = at(a, x + u, y + v); lo = lo.min(g); hi = hi.max(g); } }
@@ -47,7 +50,7 @@ fn motion(a: &[u8], b: &[u8], h: usize) -> [f32; 4] {
         Some([x as f32 - W as f32 / 2.0, y as f32 - h as f32 / 2.0,
               bx as f32 + sub(sad(bx - 1, by), sad(bx + 1, by)), by as f32 + sub(sad(bx, by - 1), sad(bx, by + 1))])
     }).collect();
-    let mut p = found;
+    let mut p = found.clone();
     let mut t = [0.0f32; 4];
     for _ in 0..3 {
         if p.len() < 3 { break; }
@@ -67,7 +70,17 @@ fn motion(a: &[u8], b: &[u8], h: usize) -> [f32; 4] {
         let limit = all[all.len() / 2] * 2.0 + 0.5;
         p.retain(|q| err(q) <= limit);
     }
-    t
+    // sisa gerakan tiap jalur horizontal (median), dasar anti-jelly
+    let (sc, r) = (t[3].exp() * t[2].cos() - 1.0, t[3].exp() * t[2].sin());
+    let bands = std::array::from_fn(|b| std::array::from_fn(|k| {
+        let cy = (h * (b + 1) / 9) as f32 - h as f32 / 2.0;
+        let mut v: Vec<f32> = found.iter().filter(|q| (q[1] - cy).abs() < 1.0).map(|q| {
+            q[2 + k] - if k == 0 { t[0] + sc * q[0] - r * q[1] } else { t[1] + r * q[0] + sc * q[1] }
+        }).filter(|e| e.abs() < 6.0).collect();
+        v.sort_by(f32::total_cmp);
+        if v.len() < 2 { 0.0 } else { v[v.len() / 2] }
+    }));
+    (t, bands)
 }
 
 pub fn analyze(input: &str, progress: impl Fn(String)) -> Result<Analysis, String> {
@@ -82,39 +95,86 @@ pub fn analyze(input: &str, progress: impl Fn(String)) -> Result<Analysis, Strin
     let mut r = child.stdout.take().unwrap();
     let (mut prev, mut cur) = (vec![0u8; W * gh], vec![0u8; W * gh]);
     let mut path: Vec<[f32; 4]> = Vec::new();
+    let mut bands: Vec<Bands> = Vec::new();
     while fill(&mut r, &mut cur) {
-        let next = match path.last() {
-            Some(last) => { let m = motion(&prev, &cur, gh); std::array::from_fn(|k| last[k] + m[k]) }
-            None => [0.0; 4],
+        let (next, band) = match (path.last(), bands.last()) {
+            (Some(last), Some(lb)) => {
+                let (m, d) = motion(&prev, &cur, gh);
+                (std::array::from_fn(|k| last[k] + m[k]), std::array::from_fn(|i| [lb[i][0] + d[i][0], lb[i][1] + d[i][1]]))
+            }
+            _ => ([0.0; 4], [[0.0; 2]; B]),
         };
+        bands.push(band);
         path.push(next);
         std::mem::swap(&mut prev, &mut cur);
         if path.len() % 10 == 0 { progress(format!("Analisis: {} frame", path.len())); }
     }
     let _ = child.wait();
     if path.is_empty() { return Err("Tidak ada frame".into()); }
-    Ok(Analysis { path, w, h, fps: v[2].to_string() })
+    Ok(Analysis { bands, path, w, h, fps: v[2].to_string() })
 }
 
-/// per frame: [dx, dy, rotasi, skala] koreksi, dan zoom global
-fn plan(a: &Analysis, path: &[[f32; 4]], s: &Settings) -> (Vec<[f32; 4]>, f32) {
-    let n = path.len() as isize;
-    let k_px = a.w as f32 / W as f32;
-    let c: Vec<[f32; 4]> = (0..n).map(|f| std::array::from_fn(|k| {
-        if !s.on[k] { return if k == 3 { 1.0 } else { 0.0 }; }
-        let rad = s.smooth[k].max(1) as isize;
+fn smooth(v: &[f32], rad: usize) -> Vec<f32> {
+    let (n, rad) = (v.len() as isize, rad.max(1) as isize);
+    (0..n).map(|f| {
         let (mut sum, mut tot) = (0.0, 0.0);
         for i in -rad..=rad {
             let g = (-4.5 * (i * i) as f32 / (rad * rad) as f32).exp();
-            sum += path[(f + i).clamp(0, n - 1) as usize][k] * g; tot += g;
+            sum += v[(f + i).clamp(0, n - 1) as usize] * g; tot += g;
         }
-        let d = sum / tot - path[f as usize][k];
-        match k { 0 | 1 => d * k_px, 3 => d.exp(), _ => d }
-    })).collect();
+        sum / tot
+    }).collect()
+}
+fn fix(v: &[f32], rad: usize) -> Vec<f32> { smooth(v, rad).iter().zip(v).map(|(s, x)| s - x).collect() }
+
+/// tandai bagian yang skalanya berubah terus ke satu arah
+pub fn detect_zoom(a: &Analysis) -> Zooms {
+    let rate: Vec<f32> = (0..a.path.len()).map(|f| if f == 0 { 0.0 } else { a.path[f][3] - a.path[f - 1][3] }).collect();
+    let mut out = Zooms::new();
+    let mut start = None;
+    for (f, r) in smooth(&rate, 10).iter().chain([0.0].iter()).enumerate() {
+        if r.abs() > 0.004 { start.get_or_insert(f); }
+        else if let Some(s) = start.take() { if f - s >= 8 { out.push((s, f)); } }
+    }
+    out
+}
+
+#[derive(Clone)]
+pub struct Corr { pub m: [f32; 4], pub band: Bands }
+
+/// koreksi per frame untuk satu klip, dan zoom global
+pub fn plan(a: &Analysis, g: &Seg, zooms: &Zooms) -> (Vec<Corr>, f32) {
+    let s = &g.s;
+    let path = &a.path[g.start..g.end];
+    let n = path.len();
+    let k_px = a.w as f32 / W as f32;
+    // pisahkan zoom disengaja dari getaran skala
+    let mut zp = vec![0.0f32; n];
+    for i in 1..n {
+        let f = g.start + i;
+        let zooming = zooms.iter().any(|&(x, y)| f >= x && f < y);
+        zp[i] = zp[i - 1] + if zooming { path[i][3] - path[i - 1][3] } else { 0.0 };
+    }
+    let col: [Vec<f32>; 4] = std::array::from_fn(|k| {
+        if !s.on[k] { return vec![0.0; n]; }
+        let v: Vec<f32> = (0..n).map(|i| path[i][k] - if k == 3 { zp[i] } else { 0.0 }).collect();
+        let mut d = fix(&v, s.smooth[k]);
+        if k == 3 && !s.keep_zoom { for (x, z) in d.iter_mut().zip(fix(&zp, 8)) { *x += z; } }
+        d
+    });
+    let mut c: Vec<Corr> = (0..n).map(|i| Corr {
+        m: [col[0][i] * k_px, col[1][i] * k_px, col[2][i], col[3][i].exp()],
+        band: [[0.0; 2]; B],
+    }).collect();
+    for b in 0..B { for k in 0..2 {
+        let v: Vec<f32> = a.bands[g.start..g.end].iter().map(|x| x[b][k]).collect();
+        for (i, d) in fix(&v, 8).iter().enumerate() { c[i].band[b][k] = d * k_px * s.jelly; }
+    }}
     let (hw, hh) = (a.w as f32 / 2.0, a.h as f32 / 2.0);
     let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
     let mut zoom = 1.0f32;
-    for m in &c {
+    for x in &c {
+        let m = x.m;
         let (sin, cos) = m[2].sin_cos();
         if s.mode == 0 {
             // sudut layar harus tetap di dalam gambar
@@ -137,15 +197,20 @@ fn plan(a: &Analysis, path: &[[f32; 4]], s: &Settings) -> (Vec<[f32; 4]>, f32) {
     (c, zoom)
 }
 
-fn warp(src: &[u8], dst: &mut [u8], w: usize, h: usize, m: [f32; 4], zoom: f32, skew: f32) {
+pub fn warp(src: &[u8], dst: &mut [u8], w: usize, h: usize, c: &Corr, px_scale: f32, zoom: f32, skew: f32) {
+    let m = [c.m[0] * px_scale, c.m[1] * px_scale, c.m[2], c.m[3]];
     let (sin, cos) = m[2].sin_cos();
     let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
     dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         let oy = y as f32 + 0.5 - hh;
-        let shift = skew * (oy / h as f32);
+        let shift = skew * px_scale * (oy / h as f32);
+        let p = ((y as f32 / h as f32) * 9.0 - 1.0).clamp(0.0, (B - 1) as f32);
+        let (i, t) = (p as usize, p.fract());
+        let j = (i + 1).min(B - 1);
+        let band: [f32; 2] = std::array::from_fn(|k| (c.band[i][k] + (c.band[j][k] - c.band[i][k]) * t) * px_scale);
         for (x, px) in row.chunks_mut(3).enumerate() {
-            let u = (x as f32 + 0.5 - hw + shift) / zoom - m[0];
-            let v = oy / zoom - m[1];
+            let u = (x as f32 + 0.5 - hw + shift) / zoom - m[0] - band[0];
+            let v = oy / zoom - m[1] - band[1];
             let sx = (cos * u + sin * v) / m[3] + hw - 0.5;
             let sy = (-sin * u + cos * v) / m[3] + hh - 0.5;
             if sx < -0.5 || sy < -0.5 || sx > w as f32 - 0.5 || sy > h as f32 - 0.5 { px.fill(0); continue; }
@@ -170,7 +235,7 @@ pub fn fps(a: &Analysis) -> f32 {
     let v: Vec<f32> = a.fps.split('/').filter_map(|x| x.parse().ok()).collect();
     v[0] / v.get(1).copied().unwrap_or(1.0)
 }
-fn skew(a: &Analysis, f: usize, rs: f32) -> f32 {
+pub fn skew(a: &Analysis, f: usize, rs: f32) -> f32 {
     if f == 0 { 0.0 } else { (a.path[f][0] - a.path[f - 1][0]) * a.w as f32 / W as f32 * rs }
 }
 /// decoder rgb24 mulai dari frame tertentu
@@ -184,8 +249,8 @@ fn decoder(input: &str, a: &Analysis, from: usize, noise: [f32; 3]) -> Result<Ch
 }
 
 /// pratinjau maksimal 3 detik: (lebar, tinggi, [(asli, hasil)])
-pub fn preview(input: &str, a: &Analysis, g: &Seg, at: usize, rs: f32, zoom100: bool) -> Result<(usize, usize, Vec<(Vec<u8>, Vec<u8>)>), String> {
-    let (c, zoom) = plan(a, &a.path[g.start..g.end], &g.s);
+pub fn preview(input: &str, a: &Analysis, g: &Seg, zooms: &Zooms, at: usize, rs: f32, zoom100: bool) -> Result<(usize, usize, Vec<(Vec<u8>, Vec<u8>)>), String> {
+    let (c, zoom) = plan(a, g, zooms);
     let step = if zoom100 { 1 } else { (a.w / 640).max(1) };
     let (pw, ph) = if zoom100 { (a.w.min(640), a.h.min(360)) } else { (a.w / step, a.h / step) };
     let small = |v: &[u8]| {
@@ -202,7 +267,7 @@ pub fn preview(input: &str, a: &Analysis, g: &Seg, at: usize, rs: f32, zoom100: 
     let mut out = Vec::new();
     for f in at..g.end.min(at + (3.0 * fps(a)) as usize) {
         if !fill(&mut r1, &mut x) || !fill(&mut r2, &mut y) { break; }
-        warp(&y, &mut z, a.w, a.h, c[f - g.start], zoom, skew(a, f, rs));
+        warp(&y, &mut z, a.w, a.h, &c[f - g.start], 1.0, zoom, skew(a, f, rs));
         out.push((small(&x), small(&z)));
     }
     for d in [&mut clean, &mut den] { let _ = d.kill(); let _ = d.wait(); }
@@ -210,7 +275,7 @@ pub fn preview(input: &str, a: &Analysis, g: &Seg, at: usize, rs: f32, zoom100: 
     Ok((pw, ph, out))
 }
 
-pub fn export(input: &str, output: &str, a: &Analysis, segs: &[Seg], rs: f32, encoder: &str, progress: impl Fn(String)) -> Result<(), String> {
+pub fn export(input: &str, output: &str, a: &Analysis, segs: &[Seg], zooms: &Zooms, rs: f32, encoder: &str, progress: impl Fn(String)) -> Result<(), String> {
     if input == output { return Err("File hasil harus beda dari file asli".into()); }
     let keep: Vec<&Seg> = segs.iter().filter(|g| !g.cut).collect();
     if keep.is_empty() { return Err("Semua klip dipotong".into()); }
@@ -233,14 +298,14 @@ pub fn export(input: &str, output: &str, a: &Analysis, segs: &[Seg], rs: f32, en
     let mut wr = enc.stdin.take().unwrap();
     let (mut src, mut dst) = (vec![0u8; a.w * a.h * 3], vec![0u8; a.w * a.h * 3]);
     for (i, g) in keep.iter().enumerate() {
-        let (c, zoom) = plan(a, &a.path[g.start..g.end], &g.s);
+        let (c, zoom) = plan(a, g, zooms);
         let mut dec = decoder(input, a, g.start, g.s.noise)?;
         let mut r = dec.stdout.take().unwrap();
         let mut next = 0.0f32; // posisi frame sumber berikutnya
         for n in 0..g.end - g.start {
             if !fill(&mut r, &mut src) { break; }
             if next < (n + 1) as f32 {
-                warp(&src, &mut dst, a.w, a.h, c[n], zoom, skew(a, g.start + n, rs));
+                warp(&src, &mut dst, a.w, a.h, &c[n], 1.0, zoom, skew(a, g.start + n, rs));
                 while next < (n + 1) as f32 {
                     if wr.write_all(&dst).is_err() { return Err("Encoder gagal. Coba libx264".into()); }
                     next += g.speed;
@@ -300,4 +365,17 @@ pub fn pattern(path: &str) -> Result<(), String> {
     drop(o);
     c.wait().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// salinan kecil seluruh video untuk preview instan
+pub fn proxy(input: &str, a: &Analysis) -> Result<(usize, usize, Vec<Vec<u8>>), String> {
+    let (w, h) = (480, (480 * a.h / a.w) & !1);
+    let mut c = spawn(cmd("ffmpeg").args(["-i", input, "-vf", &format!("scale={w}:{h}"), "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).stdout(Stdio::piped()))?;
+    let mut r = c.stdout.take().unwrap();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; w * h * 3];
+    while out.len() < a.path.len() && fill(&mut r, &mut buf) { out.push(buf.clone()); }
+    let _ = c.kill();
+    let _ = c.wait();
+    Ok((w, h, out))
 }
