@@ -10,7 +10,7 @@ pub struct Analysis { pub path: Vec<[f32; 3 + 1]>, pub w: usize, pub h: usize, p
 #[derive(Clone)]
 pub struct Settings {
     pub on: [bool; 4], pub smooth: [usize; 4], // X, Y, rotasi, skala
-    pub mode: usize, pub noise: [f32; 3], pub rs: f32, pub test: bool, pub encoder: String,
+    pub mode: usize, pub noise: [f32; 3],
 }
 
 fn cmd(name: &str) -> Command {
@@ -97,8 +97,8 @@ pub fn analyze(input: &str, progress: impl Fn(String)) -> Result<Analysis, Strin
 }
 
 /// per frame: [dx, dy, rotasi, skala] koreksi, dan zoom global
-fn plan(a: &Analysis, s: &Settings) -> (Vec<[f32; 4]>, f32) {
-    let n = a.path.len() as isize;
+fn plan(a: &Analysis, path: &[[f32; 4]], s: &Settings) -> (Vec<[f32; 4]>, f32) {
+    let n = path.len() as isize;
     let k_px = a.w as f32 / W as f32;
     let c: Vec<[f32; 4]> = (0..n).map(|f| std::array::from_fn(|k| {
         if !s.on[k] { return if k == 3 { 1.0 } else { 0.0 }; }
@@ -106,9 +106,9 @@ fn plan(a: &Analysis, s: &Settings) -> (Vec<[f32; 4]>, f32) {
         let (mut sum, mut tot) = (0.0, 0.0);
         for i in -rad..=rad {
             let g = (-4.5 * (i * i) as f32 / (rad * rad) as f32).exp();
-            sum += a.path[(f + i).clamp(0, n - 1) as usize][k] * g; tot += g;
+            sum += path[(f + i).clamp(0, n - 1) as usize][k] * g; tot += g;
         }
-        let d = sum / tot - a.path[f as usize][k];
+        let d = sum / tot - path[f as usize][k];
         match k { 0 | 1 => d * k_px, 3 => d.exp(), _ => d }
     })).collect();
     let (hw, hh) = (a.w as f32 / 2.0, a.h as f32 / 2.0);
@@ -163,34 +163,141 @@ fn warp(src: &[u8], dst: &mut [u8], w: usize, h: usize, m: [f32; 4], zoom: f32, 
     });
 }
 
-pub fn export(input: &str, output: &str, a: &Analysis, s: &Settings, progress: impl Fn(String)) -> Result<(), String> {
+#[derive(Clone)]
+pub struct Seg { pub start: usize, pub end: usize, pub cut: bool, pub speed: f32, pub s: Settings }
+
+pub fn fps(a: &Analysis) -> f32 {
+    let v: Vec<f32> = a.fps.split('/').filter_map(|x| x.parse().ok()).collect();
+    v[0] / v.get(1).copied().unwrap_or(1.0)
+}
+fn skew(a: &Analysis, f: usize, rs: f32) -> f32 {
+    if f == 0 { 0.0 } else { (a.path[f][0] - a.path[f - 1][0]) * a.w as f32 / W as f32 * rs }
+}
+/// decoder rgb24 mulai dari frame tertentu
+fn decoder(input: &str, a: &Analysis, from: usize, noise: [f32; 3]) -> Result<Child, String> {
+    let ss = format!("{:.4}", (from as f32 - 0.5).max(0.0) / fps(a));
+    let [l, c, t] = noise;
+    let mut d = cmd("ffmpeg");
+    d.args(["-ss", &ss, "-i", input]);
+    if l + c + t > 0.0 { d.args(["-vf", &format!("hqdn3d={l}:{c}:{t}:{t}")]); }
+    spawn(d.args(["-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).stdout(Stdio::piped()))
+}
+
+/// pratinjau maksimal 3 detik: (lebar, tinggi, [(asli, hasil)])
+pub fn preview(input: &str, a: &Analysis, g: &Seg, at: usize, rs: f32, zoom100: bool) -> Result<(usize, usize, Vec<(Vec<u8>, Vec<u8>)>), String> {
+    let (c, zoom) = plan(a, &a.path[g.start..g.end], &g.s);
+    let step = if zoom100 { 1 } else { (a.w / 640).max(1) };
+    let (pw, ph) = if zoom100 { (a.w.min(640), a.h.min(360)) } else { (a.w / step, a.h / step) };
+    let small = |v: &[u8]| {
+        let (ox, oy) = if zoom100 { ((a.w - pw) / 2, (a.h - ph) / 2) } else { (0, 0) };
+        let mut o = Vec::with_capacity(pw * ph * 3);
+        for y in 0..ph { for x in 0..pw { let i = ((oy + y * step) * a.w + ox + x * step) * 3; o.extend_from_slice(&v[i..i + 3]); } }
+        o
+    };
+    let mut clean = decoder(input, a, at, [0.0; 3])?;
+    let mut den = decoder(input, a, at, g.s.noise)?;
+    let (mut r1, mut r2) = (clean.stdout.take().unwrap(), den.stdout.take().unwrap());
+    let size = a.w * a.h * 3;
+    let (mut x, mut y, mut z) = (vec![0u8; size], vec![0u8; size], vec![0u8; size]);
+    let mut out = Vec::new();
+    for f in at..g.end.min(at + (3.0 * fps(a)) as usize) {
+        if !fill(&mut r1, &mut x) || !fill(&mut r2, &mut y) { break; }
+        warp(&y, &mut z, a.w, a.h, c[f - g.start], zoom, skew(a, f, rs));
+        out.push((small(&x), small(&z)));
+    }
+    for d in [&mut clean, &mut den] { let _ = d.kill(); let _ = d.wait(); }
+    if out.is_empty() { return Err("Pratinjau gagal".into()); }
+    Ok((pw, ph, out))
+}
+
+pub fn export(input: &str, output: &str, a: &Analysis, segs: &[Seg], rs: f32, encoder: &str, progress: impl Fn(String)) -> Result<(), String> {
     if input == output { return Err("File hasil harus beda dari file asli".into()); }
-    let (c, zoom) = plan(a, s);
+    let keep: Vec<&Seg> = segs.iter().filter(|g| !g.cut).collect();
+    if keep.is_empty() { return Err("Semua klip dipotong".into()); }
+    let audio = cmd("ffprobe").args(["-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", input])
+        .output().map(|o| !o.stdout.is_empty()).unwrap_or(false);
     let size = format!("{}x{}", a.w, a.h);
-    let [l, ch, t] = s.noise;
-    let mut dec = cmd("ffmpeg");
-    dec.args(["-i", input]);
-    if l + ch + t > 0.0 { dec.args(["-vf", &format!("hqdn3d={l}:{ch}:{t}:{t}")]); }
-    let mut dec = spawn(dec.args(["-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).stdout(Stdio::piped()))?;
-    let mut enc = spawn(cmd("ffmpeg").args(["-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-r", &a.fps, "-i", "-", "-i", input,
-        "-map", "0:v", "-map", "1:a?", "-c:v", &s.encoder, "-b:v", "25M", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", output]).stdin(Stdio::piped()))?;
-    let mut r = dec.stdout.take().unwrap();
+    let mut e = cmd("ffmpeg");
+    e.args(["-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-r", &a.fps, "-i", "-"]);
+    if audio {
+        let r = fps(a);
+        let mut graph = String::new();
+        for (i, g) in keep.iter().enumerate() {
+            graph += &format!("[1:a]atrim=start={}:end={},asetpts=PTS-STARTPTS,atempo={}[a{i}];", g.start as f32 / r, g.end as f32 / r, g.speed);
+        }
+        for i in 0..keep.len() { graph += &format!("[a{i}]"); }
+        graph += &format!("concat=n={}:v=0:a=1[a]", keep.len());
+        e.args(["-i", input, "-filter_complex", &graph, "-map", "0:v", "-map", "[a]", "-c:a", "aac"]);
+    }
+    let mut enc = spawn(e.args(["-c:v", encoder, "-b:v", "25M", "-pix_fmt", "yuv420p", output]).stdin(Stdio::piped()))?;
     let mut wr = enc.stdin.take().unwrap();
     let (mut src, mut dst) = (vec![0u8; a.w * a.h * 3], vec![0u8; a.w * a.h * 3]);
-    let fps: Vec<f32> = a.fps.split('/').filter_map(|x| x.parse().ok()).collect();
-    let limit = if s.test { (5.0 * fps[0] / fps.get(1).unwrap_or(&1.0)) as usize } else { usize::MAX };
-    let mut f = 0;
-    while f < c.len().min(limit) && fill(&mut r, &mut src) {
-        let vx = if f > 0 { (a.path[f][0] - a.path[f - 1][0]) * a.w as f32 / W as f32 } else { 0.0 };
-        warp(&src, &mut dst, a.w, a.h, c[f], zoom, vx * s.rs);
-        if wr.write_all(&dst).is_err() { break; }
-        f += 1;
-        if f % 5 == 0 { progress(format!("Ekspor: {f}/{}", c.len().min(limit))); }
+    for (i, g) in keep.iter().enumerate() {
+        let (c, zoom) = plan(a, &a.path[g.start..g.end], &g.s);
+        let mut dec = decoder(input, a, g.start, g.s.noise)?;
+        let mut r = dec.stdout.take().unwrap();
+        let mut next = 0.0f32; // posisi frame sumber berikutnya
+        for n in 0..g.end - g.start {
+            if !fill(&mut r, &mut src) { break; }
+            if next < (n + 1) as f32 {
+                warp(&src, &mut dst, a.w, a.h, c[n], zoom, skew(a, g.start + n, rs));
+                while next < (n + 1) as f32 {
+                    if wr.write_all(&dst).is_err() { return Err("Encoder gagal. Coba libx264".into()); }
+                    next += g.speed;
+                }
+            }
+            if n % 5 == 0 { progress(format!("Klip {}/{}: {n}/{}", i + 1, keep.len(), g.end - g.start)); }
+        }
+        let _ = dec.kill();
+        let _ = dec.wait();
     }
     drop(wr);
-    drop(r);
-    let _ = dec.kill();
-    let _ = dec.wait();
-    if !enc.wait().map_err(|e| e.to_string())?.success() { return Err("Encoder gagal. Coba libx264".into()); }
+    if !enc.wait().map_err(|x| x.to_string())?.success() { return Err("Encoder gagal. Coba libx264".into()); }
+    Ok(())
+}
+
+/// ukur rolling shutter dari rekaman pola garis yang digeser kanan-kiri
+pub fn calibrate(input: &str) -> Result<f32, String> {
+    let h = 180;
+    let mut child = spawn(cmd("ffmpeg").args(["-i", input, "-t", "10", "-vf", &format!("scale={W}:{h}"), "-pix_fmt", "gray", "-f", "rawvideo", "-"]).stdout(Stdio::piped()))?;
+    let mut r = child.stdout.take().unwrap();
+    let shift = |a: &[u8], ya: usize, b: &[u8], yb: usize| {
+        let e: Vec<i32> = (-60i32..=60).map(|d| (60..W - 60).map(|x| (b[yb * W + x] as i32 - a[ya * W + (x as i32 - d) as usize] as i32).abs()).sum()).collect();
+        let i = (0..e.len()).min_by_key(|&i| e[i]).unwrap();
+        let mut v = i as f32 - 60.0;
+        if i > 0 && i < 120 { let q = e[i - 1] - 2 * e[i] + e[i + 1]; if q > 0 { v += 0.5 * (e[i - 1] - e[i + 1]) as f32 / q as f32; } }
+        v
+    };
+    let (mut prev, mut cur) = (vec![0u8; W * h], vec![0u8; W * h]);
+    let mut s: Vec<(f32, f32)> = Vec::new();
+    let mut first = true;
+    while fill(&mut r, &mut cur) {
+        if !first {
+            let v = shift(&prev, h / 2, &cur, h / 2);
+            if v.abs() > 2.0 && v.abs() < 55.0 { s.push((v, shift(&cur, h / 5, &cur, h * 4 / 5) / 0.6)); }
+        }
+        first = false;
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let _ = child.wait();
+    if s.len() < 10 { return Err("Gerakan kurang terbaca, rekam ulang".into()); }
+    let n = s.len() as f32;
+    let (mv, ms) = (s.iter().map(|q| q.0).sum::<f32>() / n, s.iter().map(|q| q.1).sum::<f32>() / n);
+    let (num, den) = s.iter().fold((0.0, 0.0), |(x, y), q| (x + (q.0 - mv) * (q.1 - ms), y + (q.0 - mv) * (q.0 - mv)));
+    if den / n < 9.0 { return Err("Gerakkan kamera ke kanan DAN kiri".into()); }
+    Ok((num / den).clamp(-1.0, 1.0))
+}
+
+pub fn pattern(path: &str) -> Result<(), String> {
+    let (w, h) = (1920usize, 1080usize);
+    let widths = [60, 110, 40, 150, 80, 45, 130, 70, 95, 55];
+    let mut row = vec![255u8; w];
+    let (mut x, mut i) = (30, 0);
+    while x < w { let b = widths[i % 10]; row[x..(x + b).min(w)].fill(0); x += b + widths[(i * 3 + 4) % 10]; i += 1; }
+    let mut c = spawn(cmd("ffmpeg").args(["-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "1920x1080", "-i", "-", "-frames:v", "1", path]).stdin(Stdio::piped()))?;
+    let mut o = c.stdin.take().unwrap();
+    for _ in 0..h { o.write_all(&row).map_err(|e| e.to_string())?; }
+    drop(o);
+    c.wait().map_err(|e| e.to_string())?;
     Ok(())
 }
