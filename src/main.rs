@@ -65,7 +65,7 @@ impl App {
     fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(a) = self.data.clone() else { return };
         let g = &mut self.segs[self.sel];
-        let before = (g.s.on, g.s.smooth, g.s.mode, g.s.jelly, g.s.keep_zoom);
+        let before = (g.s.on, g.s.smooth, g.s.mode, g.s.jelly, g.s.keep_zoom, g.s.max_crop);
         ui.heading(format!("Klip {}", self.sel + 1));
         for (k, name) in ["X", "Y", "Rotasi", "Scale"].iter().enumerate() {
             ui.checkbox(&mut g.s.on[k], *name);
@@ -73,12 +73,19 @@ impl App {
         }
         ui.checkbox(&mut g.s.keep_zoom, "Biarkan zoom asli");
         for (i, n) in ["Crop", "Tanpa crop", "Utuh (mengecil)"].iter().enumerate() { ui.radio_value(&mut g.s.mode, i, *n); }
-        ui.add(egui::Slider::new(&mut g.s.jelly, 0.0..=1.5).text("anti-jelly"));
+        ui.add(egui::Slider::new(&mut g.s.jelly, 0.0..=1.5).text("anti-wobble (eksperimen)"));
+        ui.add(egui::Slider::new(&mut g.s.max_crop, 1.0..=1.5).text("maks crop"));
         if ui.add(egui::Slider::new(&mut self.rs, -1.0..=1.0).text("rolling shutter")).changed() {
             let _ = std::fs::write(rs_file(), self.rs.to_string());
         }
+        if ui.button("Ukur RS dari video ini").clicked() {
+            match auto_rs(&a) {
+                Ok(v) => { self.rs = v; let _ = std::fs::write(rs_file(), v.to_string()); self.status = format!("RS dari video: {v:.2}"); }
+                Err(e) => self.status = e,
+            }
+        }
         ui.add(egui::Slider::new(&mut g.speed, 0.5..=4.0).text("speed"));
-        if before != (g.s.on, g.s.smooth, g.s.mode, g.s.jelly, g.s.keep_zoom) { self.plan = None; }
+        if before != (g.s.on, g.s.smooth, g.s.mode, g.s.jelly, g.s.keep_zoom, g.s.max_crop) { self.plan = None; }
         ui.separator();
         for (k, name) in ["bintik", "warna", "antar-frame"].iter().enumerate() {
             ui.add(egui::Slider::new(&mut g.s.noise[k], 0.0..=15.0).text(*name));
@@ -180,7 +187,7 @@ impl eframe::App for App {
             match m {
                 Msg::Info(t) | Msg::Done(t) => self.status = t,
                 Msg::Ready(a, p) => {
-                    let s = Settings { on: [true, true, true, false], smooth: [24; 4], mode: 0, noise: [3.0, 5.0, 4.0], jelly: 1.0, keep_zoom: false };
+                    let s = Settings { on: [true, true, true, false], smooth: [24; 4], mode: 0, max_crop: 1.15, noise: [3.0, 5.0, 4.0], jelly: 0.0, keep_zoom: false };
                     self.segs = vec![Seg { start: 0, end: a.path.len(), cut: false, speed: 1.0, s }];
                     self.zooms = detect_zoom(&a); self.sel = 0; self.pos = 0.0;
                     self.proxy = p; self.data = Some(a); self.status = "Siap".into();
